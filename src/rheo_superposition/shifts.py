@@ -64,6 +64,9 @@ def normalize_shift_mode(mode: str) -> str:
     return aliases[s]
 
 def make_reference_in_master_frame(d: dict, log10_aT: float, log10_bT: float) -> dict:
+    if "log_series" in d:
+        return {**d, "x": d["x"] + log10_aT,
+                "log_series": {key: values + log10_bT for key, values in d["log_series"].items()}}
     return {
         "omega": 10.0 ** (d["x"] + log10_aT),
         "Gp": 10.0 ** (d["logGp"] + log10_bT),
@@ -152,6 +155,9 @@ def make_fixed_bT_result(log10_bT: float = 0.0, n_points: int = 0) -> dict:
 
 
 def estimate_log10_aT(ref: dict, target: dict, config: TTSConfig) -> dict:
+    if "log_horizontal" in target:
+        from .templates import fit_horizontal
+        return fit_horizontal(ref, target, config)
     from scipy.optimize import minimize_scalar
 
     spline, x_range, _, _ = make_cubic_spline(ref["x"], ref["logTanDelta"])
@@ -200,6 +206,9 @@ def estimate_log10_aT(ref: dict, target: dict, config: TTSConfig) -> dict:
 
 
 def estimate_log10_bT(ref: dict, target: dict, log10_aT: float, config: TTSConfig) -> dict:
+    if "log_series" in target:
+        from .templates import fit_vertical
+        return fit_vertical(ref, target, log10_aT, config)
     from scipy.optimize import minimize_scalar
 
     sp_gp, range_gp, _, _ = make_cubic_spline(ref["x"], ref["logGp"])
@@ -256,10 +265,101 @@ def estimate_log10_bT(ref: dict, target: dict, log10_aT: float, config: TTSConfi
     }
 
 
+def response_logs(block, config):
+    if config.template:
+        logs = block["log_series"]
+        return {**logs, "tan δ": block["log_horizontal"]} if config.template.dynamic else logs
+    if config.measurement == "dynamic":
+        return {"G1": block["logGp"], "G2": block["logGpp"], "tan δ": block["logTanDelta"]}
+    return {config.response_name: block["log_response"]}
+
+
+def fit_selected_horizontal(ref, target, config, anchor_y):
+    from scipy.optimize import minimize_scalar
+
+    names = config.horizontal_responses
+    estimates_y = normalize_shift_mode(config.shift_mode) == "both"
+    target_x = target["x"]
+    curves = []
+    edges = []
+    for name in names:
+        ref_y = ref["log_series"][name]
+        valid = np.isfinite(ref_y)
+        if len(np.unique(ref["x"][valid])) < 4:
+            return {**make_fixed_aT_result(np.nan), "success_aT": False, "aT_is_fixed": False,
+                    "loss_aT": np.inf, "diagnostic_aT": f"Too few reference points for {name}."}
+        spline, (lo, hi), _, _ = make_cubic_spline(ref["x"][valid], ref_y[valid])
+        y = target["log_series"][name]
+        valid = np.isfinite(y)
+        x = target_x[valid]
+        edges.extend(lo - x)
+        edges.extend(hi - x)
+        curves.append((name, x, y[valid], spline, lo, hi))
+
+    def evaluate(dx):
+        residuals = []
+        for name, x, y, spline, lo, hi in curves:
+            shifted = x + dx
+            mask = (shifted >= lo) & (shifted <= hi)
+            if mask.sum() < config.min_overlap_points:
+                return np.inf, 0
+            residuals.append((name, y[mask] - spline(shifted[mask])))
+        shiftable = [r for name, r in residuals if name not in config.unshifted_fit_responses]
+        # Remove the common level difference when vertical displacement is free.
+        dy = (float(np.median(np.concatenate(shiftable))) if shiftable else 0.0) if estimates_y else (
+            anchor_y - config.fixed_log10_bT
+        )
+        losses = [custom_composite_loss(r if name in config.unshifted_fit_responses else r - dy,
+                                        b=config.loss_b, c=config.loss_c)
+                  for name, r in residuals]
+        return float(np.mean(losses)), min(len(r) for _, r in residuals)
+
+    bounds = config.log10_aT_bounds
+    edges = np.unique(np.clip(edges, *bounds))
+    grid = np.unique(np.concatenate((np.linspace(*bounds, 241), edges, (edges[:-1] + edges[1:]) / 2)))
+    scores = np.array([evaluate(dx)[0] for dx in grid])
+    finite = np.flatnonzero(np.isfinite(scores))
+    result = make_fixed_aT_result(np.nan)
+    result.update(aT_is_fixed=False, aT_search_lower=bounds[0], aT_search_upper=bounds[1],
+                  success_aT=False, loss_aT=np.inf, diagnostic_aT="Insufficient overlap in horizontal responses.")
+    if not finite.size:
+        return result
+
+    candidates = [(scores[i], grid[i]) for i in finite]
+    best_indices = finite[np.argsort(scores[finite])[:8]]
+    for i in best_indices:
+        lo, hi = grid[max(0, i - 1)], grid[min(len(grid) - 1, i + 1)]
+        fit = minimize_scalar(lambda dx: min(evaluate(dx)[0], 1e30), bounds=(lo, hi),
+                              method="bounded", options={"xatol": 1e-8})
+        candidates.append((evaluate(fit.x)[0], fit.x))
+    loss, dx = min(candidates)
+    ambiguous = any(abs(other - dx) > 0.1 and score <= loss + 1e-8 for score, other in candidates)
+    result.update(log10_aT=dx, aT=10.0 ** dx, loss_aT=loss, n_overlap_aT=evaluate(dx)[1],
+                  success_aT=not ambiguous,
+                  diagnostic_aT="Horizontal shift is ambiguous. Check the response selection or fix a factor."
+                  if ambiguous else "")
+    return result
+
+
+def _sequential_fit_data(data, config):
+    if config.horizontal_responses or config.vertical_responses:
+        return {label: {**block, "log_series": response_logs(block, config)} for label, block in data.items()}
+    if config.template or config.measurement == "dynamic":
+        return data
+    return {label: {**block, "log_horizontal": block["log_response"],
+                    "log_series": {config.response_name: block["log_response"]}}
+            for label, block in data.items()}
+
+
 def estimate_horizontal_shift_factors(data: dict[str, dict], config: TTSConfig) -> pd.DataFrame:
-    if config.measurement != "dynamic":
-        from .scalar import scalar_horizontal, scalar_vertical
+    if config.template is None and config.measurement != "dynamic" and not (config.sequential_scalar_fit or config.horizontal_responses or config.vertical_responses):
+        from .scalar import scalar_horizontal
         return scalar_horizontal(data, config)
+    if config.horizontal_responses or config.vertical_responses:
+        from dataclasses import replace
+        if not config.horizontal_responses:
+            config = replace(config, horizontal_responses=config.default_fit_responses[0])
+    data = _sequential_fit_data(data, config)
     shift_mode = normalize_shift_mode(config.shift_mode)
     estimate_aT = shift_mode in {"both", "horizontal_only"}
     estimate_bT_later = shift_mode in {"both", "vertical_only"}
@@ -312,11 +412,13 @@ def estimate_horizontal_shift_factors(data: dict[str, dict], config: TTSConfig) 
         local_ref = make_reference_in_master_frame(
             data[anchor], anchor_row["log10_aT"], anchor_row["log10_bT"]
         )
-        at = (
-            estimate_log10_aT(local_ref, data[temperature], config)
-            if estimate_aT
-            else make_fixed_aT_result(config.fixed_log10_aT, len(data[temperature]["x"]))
-        )
+        if not estimate_aT:
+            at = make_fixed_aT_result(config.fixed_log10_aT, len(data[temperature]["x"]))
+        elif config.horizontal_responses:
+            ref = {**data[anchor], "x": local_ref["x"]}
+            at = fit_selected_horizontal(ref, data[temperature], config, anchor_row["log10_bT"])
+        else:
+            at = estimate_log10_aT(local_ref, data[temperature], config)
         bt = make_fixed_bT_result(provisional_log10_bT, len(data[temperature]["x"]))
         local_at = float(at["log10_aT"]) - float(anchor_row["log10_aT"])
         local_bt = float(bt["log10_bT"]) - float(anchor_row["log10_bT"])
@@ -352,9 +454,10 @@ def estimate_vertical_shift_factors(
     horizontal_shifts: pd.DataFrame,
     config: TTSConfig,
 ) -> pd.DataFrame:
-    if config.measurement != "dynamic":
-        from .scalar import scalar_horizontal, scalar_vertical
+    if config.template is None and config.measurement != "dynamic" and not (config.sequential_scalar_fit or config.horizontal_responses or config.vertical_responses):
+        from .scalar import scalar_vertical
         return scalar_vertical(data, horizontal_shifts, config)
+    data = _sequential_fit_data(data, config)
     shift_mode = normalize_shift_mode(config.shift_mode)
     estimate_bT = shift_mode in {"both", "vertical_only"}
     t_ref = _validate_reference_temperature(data, config)
@@ -408,11 +511,13 @@ def estimate_vertical_shift_factors(
         local_ref = make_reference_in_master_frame(
             data[anchor], float(anchor_row["log10_aT"]), float(anchor_row["log10_bT"])
         )
-        bt = (
-            estimate_log10_bT(local_ref, data[temperature], float(target_row["log10_aT"]), config)
-            if estimate_bT
-            else make_fixed_bT_result(config.fixed_log10_bT, len(data[temperature]["x"]))
-        )
+        if not estimate_bT:
+            bt = make_fixed_bT_result(config.fixed_log10_bT, len(data[temperature]["x"]))
+        elif target_row["success_aT"] or target_row.get("aT_manual", False) or "log_series" not in data[temperature]:
+            bt = estimate_log10_bT(local_ref, data[temperature], float(target_row["log10_aT"]), config)
+        else:
+            bt = {**make_fixed_bT_result(np.nan), "success_bT": False, "bT_is_fixed": False,
+                  "diagnostic_bT": "Horizontal fit failed."}
         local_bt = float(bt["log10_bT"]) - float(anchor_row["log10_bT"])
         target_row.update({
             **bt,
@@ -433,9 +538,105 @@ def estimate_vertical_shift_factors(
     return add_boundary_flags(result)
 
 
+def estimate_shift_batches(data, config, horizontal=None):
+    """Fit complete conditions first, then jointly register incomplete curves."""
+    from .scalar import fit_curve
+
+    reference = _validate_reference_temperature(data, config)
+    incomplete = {label for label, block in data.items() if block.get("missing_values")}
+    mode = normalize_shift_mode(config.shift_mode)
+    names_h, names_v = config.default_fit_responses
+    if reference in incomplete:
+        ref_logs = response_logs(data[reference], config)
+        required = ()
+        if horizontal is None and mode in {"both", "horizontal_only"}:
+            required += config.horizontal_responses or names_h
+        if mode in {"both", "vertical_only"}:
+            required += config.vertical_responses or names_v
+        if any(np.unique(data[reference]["x"][np.isfinite(ref_logs[name])]).size < 4
+               for name in required):
+            incomplete.update(data)
+    normal = {label: block for label, block in data.items()
+              if label not in incomplete or label == reference}
+    seed = (estimate_horizontal_shift_factors(normal, config) if horizontal is None
+            else horizontal[horizontal.T_label.isin(normal)].copy())
+    final = estimate_vertical_shift_factors(normal, seed, config)
+    if not incomplete - {reference}:
+        return seed, final
+
+    anchors = final.set_index("T_label").to_dict("index")
+    fixed_positions = horizontal.set_index("T_label")["log10_aT"] if horizontal is not None else None
+    fallback = []
+    for label in get_temperature_fit_order(data, reference):
+        if label not in incomplete:
+            continue
+        ordered = sorted(anchors, key=lambda key: abs(temp_sort_value(key) - temp_sort_value(label)))
+        target = data[label]
+        responses = response_logs(target, config)
+        fit = None
+        anchor = reference
+        fixed_x = None if fixed_positions is None else float(fixed_positions.at[label])
+        for candidate in ordered:
+            row = anchors[candidate]
+            if not (row["success_aT"] and row["success_bT"]):
+                continue
+            base = data[candidate]
+            base_responses = response_logs(base, config)
+            curves = []
+            for name in config.response_options[1]:
+                x1, y1 = base["x"], base_responses[name]
+                x2, y2 = target["x"], responses[name]
+                valid1 = np.isfinite(x1) & np.isfinite(y1)
+                valid2 = np.isfinite(x2) & np.isfinite(y2)
+                if np.unique(x1[valid1]).size >= 4 and valid2.sum() >= config.min_overlap_points:
+                    curves.append((
+                        dict(x=x1[valid1] + row["log10_aT"], log_response=y1[valid1] + row["log10_bT"]),
+                        dict(x=x2[valid2], log_response=y2[valid2]),
+                    ))
+            if not curves:
+                continue
+            fit = fit_curve(*curves[0], config, fixed_x=fixed_x, additional_curves=curves[1:])
+            anchor = candidate
+            if np.isfinite(fit["loss"]):
+                fit["success"] = True
+                if fit["ambiguous"]:
+                    fit["diagnostic"] = "A minimum was found; the two shifts are not independently identifiable."
+                break
+        if fit is None:
+            fit = dict(dx=np.nan, dy=np.nan, loss=np.inf, count=0, success=False,
+                       diagnostic="Too few paired values to fit this condition.")
+        if horizontal is not None and np.isfinite(fixed_x):
+            fit["dx"] = fixed_x
+        row = anchors[anchor]
+        dx, dy = fit["dx"], fit["dy"]
+        local_x, local_y = dx - row["log10_aT"], dy - row["log10_bT"]
+        result = {
+            **row, **make_fixed_aT_result(dx, fit["count"]), **make_fixed_bT_result(dy, fit["count"]),
+            "T_label": label, "T_value": temp_sort_value(label),
+            "loss_aT": fit["loss"], "loss_bT": fit["loss"],
+            "success_aT": fit["success"], "success_bT": fit["success"],
+            "aT_search_lower": config.log10_aT_bounds[0], "aT_search_upper": config.log10_aT_bounds[1],
+            "bT_search_lower": config.log10_bT_bounds[0], "bT_search_upper": config.log10_bT_bounds[1],
+            "aT_is_fixed": horizontal is not None, "bT_is_fixed": False,
+            "match_to": anchor, "match_to_aT": anchor, "match_to_bT": anchor,
+            "log10_aT_local": local_x, "log10_bT_local": local_y,
+            "aT_local": 10.0 ** local_x, "bT_local": 10.0 ** local_y,
+            "fit_order": len(normal) + len(fallback), "is_reference": False,
+            "calculation_stage": "missing_data_joint", "shift_mode": "both",
+            "identifiable": not fit.get("ambiguous", False), "overlap_by_response": None,
+            "diagnostic": fit["diagnostic"], "diagnostic_aT": "", "diagnostic_bT": "",
+        }
+        fallback.append(result)
+
+    def append_fallback(table):
+        combined = pd.concat([table, pd.DataFrame(fallback)], ignore_index=True)
+        return add_boundary_flags(combined.sort_values("T_value", na_position="last").reset_index(drop=True))
+
+    return append_fallback(seed), append_fallback(final)
+
+
 def estimate_shift_factors(data: dict[str, dict], config: TTSConfig) -> pd.DataFrame:
-    horizontal = estimate_horizontal_shift_factors(data, config)
-    return estimate_vertical_shift_factors(data, horizontal, config)
+    return estimate_shift_batches(data, config)[1]
 
 
 def add_boundary_flags(shifts: pd.DataFrame, eps: float = 1.0e-3) -> pd.DataFrame:
@@ -453,6 +654,9 @@ def add_boundary_flags(shifts: pd.DataFrame, eps: float = 1.0e-3) -> pd.DataFram
 
 
 def make_shifted_dataframe(data: dict[str, dict], shifts: pd.DataFrame) -> pd.DataFrame:
+    if data and "template" in next(iter(data.values())):
+        from .templates import template_shifted_dataframe
+        return template_shifted_dataframe(data, shifts)
     if data and "response" in next(iter(data.values())):
         from .scalar import scalar_shifted_dataframe
         return scalar_shifted_dataframe(data, shifts)

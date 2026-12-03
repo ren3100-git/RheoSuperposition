@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import tkinter as tk
 import traceback
@@ -8,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import pandas as pd
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
@@ -15,7 +17,7 @@ from matplotlib.figure import Figure
 from ..controller import TTSController
 from ..models import TTSConfig
 from ..plotting import (draw_unshifted_preview, get_temperature_colors,
-                        configure_condition_axis, condition_positions)
+                        configure_condition_axis, condition_positions, draw_template_curves, fit_master_curve_view, decade_limits)
 from ..readers import (
     normalize_condition_label,
     parse_stacked_header_table,
@@ -28,14 +30,18 @@ from ..settings import (
     output_dialog_initial_directory,
     save_path_settings,
 )
-from ..shifts import make_shifted_dataframe
+from ..shifts import make_shifted_dataframe, response_logs
+from ..templates import CurveTemplate, Variable
+from .template_editor import TemplateEditor
 from ..exporters import public_shift_table
 from .input_table import InputTable
 from .theme import configure_plot_fonts
 from .widgets import EditableShiftTable
 
-APP_TITLE = "RheoSuperposition v5.0.5"
+APP_TITLE = "RheoSuperposition v5.1.0"
 MASTER_CURVE_BOX_ASPECT = 0.60
+RESULT_DISPLAY_DPI = 125
+RESULT_EXPORT_DPI = 600
 
 def _parse_float(value: str, field_name: str) -> float:
     try:
@@ -70,6 +76,8 @@ class TTSShiftGUI(tk.Tk):
         configure_plot_fonts()
         self.title(APP_TITLE)
         self.controller = TTSController()
+        self.template = None
+        self._template_plot_regions = {}
         self.geometry("1500x900")
         self.minsize(1180, 720)
 
@@ -126,8 +134,6 @@ class TTSShiftGUI(tk.Tk):
         self.bt_lower_var = tk.StringVar(value="-6")
         self.bt_upper_var = tk.StringVar(value="6")
 
-        self.horizontal_temperature_var = tk.StringVar(value="")
-        self.vertical_temperature_var = tk.StringVar(value="")
         self.horizontal_step_var = tk.StringVar(value="0.01")
         self.horizontal_shift_step_var = tk.StringVar(value="0.1")
         self.vertical_step_var = tk.StringVar(value="0.01")
@@ -143,7 +149,7 @@ class TTSShiftGUI(tk.Tk):
         header.pack(fill="x")
         ttk.Label(header, text="Measurement").pack(side="left", padx=(0, 6))
         measurement = ttk.Combobox(header, textvariable=self.measurement_var,
-                                  values=("dynamic", "relaxation", "creep"), state="readonly", width=13)
+                                  values=("dynamic", "relaxation", "creep", "custom"), state="readonly", width=13)
         measurement.pack(side="left", padx=(0, 12))
         measurement.bind("<<ComboboxSelected>>", self._measurement_changed)
         ttk.Label(header, text="Reference condition").pack(side="left", padx=(0, 8))
@@ -153,17 +159,16 @@ class TTSShiftGUI(tk.Tk):
         self.editor_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.editor_tab, text="1. Data input")
         self.input_tab = ttk.Frame(self.notebook)
-        self.horizontal_tab = ttk.Frame(self.notebook)
         self.vertical_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.input_tab, text="2. Data preview")
-        self.notebook.add(self.horizontal_tab, text="3. Horizontal shift")
-        self.notebook.add(self.vertical_tab, text="4. Vertical shift / Export")
+        self.notebook.add(self.input_tab, text="2. Preview and settings")
+        self.notebook.add(self.vertical_tab, text="3. Results")
         self.notebook.pack(fill="both", expand=True, padx=6, pady=(6, 0))
 
         self._build_editor_tab()
         self._build_input_tab()
-        self._build_horizontal_tab()
         self._build_vertical_tab()
+        self._build_horizontal_tab()
+        self._configure_fit_responses(self._build_config())
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         status_frame = ttk.Frame(self)
@@ -199,23 +204,128 @@ class TTSShiftGUI(tk.Tk):
                       anchor="w", pady=8)
         ttk.Label(outer, textvariable=self.input_help_var).pack(anchor="w")
         ttk.Button(bar, text="New template", command=self._new_template).pack(side="left", padx=8)
+        ttk.Button(bar, text="Edit custom template…", command=self._edit_template).pack(side="left", padx=4)
+        ttk.Button(bar, text="Load template…", command=self._load_template).pack(side="left", padx=4)
+        ttk.Button(bar, text="Save template…", command=self._save_template).pack(side="left", padx=4)
         self.input_table = InputTable(outer)
         self.input_table.pack(fill="both", expand=True)
 
     def _measurement_changed(self, _event=None):
         kind = self.measurement_var.get()
-        self.input_table.variables = ("w", "G1", "G2") if kind == "dynamic" else ("t", "J" if kind == "creep" else "G")
-        self.input_table.update_selection_label()
-        self.input_table.changed()
-        self.shift_mode_var.set("both" if kind == "dynamic" else "horizontal_only")
+        if kind == "custom":
+            if self.template is None:
+                self._edit_template()
+                return
+            self.input_table.variables = tuple(v.name for v in self.template.variables)
+        elif kind == "dynamic":
+            self.input_table.variables = ("w", "G1", "G2")
+        else:
+            self.input_table.variables = ("t", "J" if kind == "creep" else "G")
+        self._reset_template_table()
+        self._sync_fixed_shifts()
+        self._configure_fit_responses(TTSConfig(measurement=kind, template=self._configured_template()))
+        name = self.template.name if kind == "custom" and self.template else kind
         self.input_help_var.set(
-            f"{kind}: {', '.join(self.input_table.variables)} ({len(self.input_table.variables)} columns per condition). "
-            "x_shifted = x × a_x; y_shifted = y × b_y. Re-apply data after changing measurement."
+            f"{name}: {', '.join(self.input_table.variables)} ({len(self.input_table.variables)} columns per condition). "
+            "Apply data after changing the template."
         )
 
+    def _edit_template(self):
+        kind = self.measurement_var.get()
+        template = self.template if kind == "custom" else None
+        if kind == "dynamic":
+            template = CurveTemplate(
+                "Custom dynamic",
+                (Variable("w", r"$\omega$", "rad s⁻¹"),
+                 Variable("G1", r"$G^{\prime}$", "Pa"),
+                 Variable("G2", r"$G^{\prime\prime}$", "Pa")),
+                "w", ("G1", "G2"), "", ("G1", "G2"), dynamic=True,
+            )
+        elif kind in {"relaxation", "creep"}:
+            name, unit = ("J", "Pa⁻¹") if kind == "creep" else ("G", "Pa")
+            template = CurveTemplate(
+                f"Custom {kind}", (Variable("t", "$t$", "s"), Variable(name, f"${name}(t)$", unit)),
+                "t", (name,), name, (name,),
+            )
+        TemplateEditor(self, template, self.condition_name_var.get(),
+                       self.condition_unit_var.get(), self._apply_template)
+
+    def _apply_template(self, template):
+        self.template = template
+        self.measurement_var.set("custom")
+        self.condition_name_var.set(template.condition_name)
+        self.condition_unit_var.set(template.condition_unit)
+        self._measurement_changed()
+        self.status_var.set(f"Template selected: {template.name}. Input table reset to the new template.")
+
+    def _load_template(self):
+        filename = filedialog.askopenfilename(parent=self, filetypes=[("Template", "*.json")])
+        if filename:
+            try:
+                self._apply_template(CurveTemplate.from_json(Path(filename).read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self._show_error("Could not load template", exc)
+
+    def _save_template(self):
+        if self.template is None or self.measurement_var.get() != "custom":
+            messagebox.showinfo(APP_TITLE, "Select a custom template before saving.", parent=self)
+            return
+        filename = filedialog.asksaveasfilename(parent=self, defaultextension=".json",
+                                                filetypes=[("Template", "*.json")])
+        if filename:
+            try:
+                Path(filename).write_text(self._configured_template().to_json(), encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                self._show_error("Could not save template", exc)
+
+    def _configured_template(self):
+        if self.measurement_var.get() != "custom" or self.template is None:
+            return None
+        return replace(self.template, condition_name=self.condition_name_var.get().strip(),
+                       condition_unit=self.condition_unit_var.get().strip())
+
+    def _restore_template_plot(self, ax):
+        region = self._template_plot_regions.pop(ax, None)
+        if region is not None:
+            for extra in list(ax.figure.axes):
+                if getattr(extra, "_template_base_axis", None) is ax:
+                    extra.remove()
+            ax.set_subplotspec(region)
+
+    def _draw_template_shift_plot(self, stage):
+        ax = getattr(self, stage + "_curve_ax")
+        factor_ax = getattr(self, stage + "_factor_ax")
+        current = getattr(self, stage + "_current")
+        visible = getattr(self, stage + "_visible")
+        selected = getattr(self, "selected_" + stage + "_temperature")
+        region = self._template_plot_regions.setdefault(ax, ax.get_subplotspec())
+        draw_template_curves(ax, region, self.data, self.config.template, self.temperature_colors,
+                             stage=stage, shifts=current, visible=visible, selected=selected,
+                             x_limits=self._plot_x_limits())
+        factor_ax.clear()
+        labels = current.T_label.astype(str).tolist() if current is not None else []
+        positions = configure_condition_axis(factor_ax, labels, self.condition_axis_scale_var.get(),
+                                             self._condition_axis_label())
+        key = "log10_aT" if stage == "horizontal" else "log10_bT"
+        factor_ax.set_ylabel(r"$\log_{10}(a_x)$" if stage == "horizontal" else r"$\log_{10}(b_y)$")
+        if current is not None:
+            for position, label, value in zip(positions, labels, current[key]):
+                if visible.get(label, True):
+                    factor_ax.scatter(position, value, color=self._temperature_color(label))
+            factor_ax.axhline(0, color="gray", linestyle=":", linewidth=0.8)
+        self._apply_factor_y_direction(factor_ax)
+        setattr(self, "_" + stage + "_plot_dirty", False)
+        getattr(self, stage + "_canvas").draw_idle()
+
     def _new_template(self):
+        if self.measurement_var.get() == "custom" and self.template is None:
+            self._edit_template()
+            return
         if not messagebox.askyesno(APP_TITLE, "Replace the input editor with an empty template?", parent=self):
             return
+        self._reset_template_table()
+
+    def _reset_template_table(self):
         variables = self.input_table.variables
         label = self.t_ref_var.get().strip() or "reference"
         self.input_table.set_rows([[label] + [""] * (len(variables)-1), list(variables),
@@ -225,18 +335,25 @@ class TTSShiftGUI(tk.Tk):
         config = self._build_config()
         loaded = self.controller.state.config
         if loaded is not None:
-            fields = ("measurement", "condition_name", "condition_unit", "input_scale", "T_ref")
+            fields = ("measurement", "condition_name", "condition_unit", "input_scale", "T_ref", "template")
             if any(getattr(config, k) != getattr(loaded, k) for k in fields):
-                raise ValueError("Measurement, condition, reference or input scale changed. Apply data again.")
+                raise ValueError("Template, measurement, condition, reference or input scale changed. Apply data again.")
         if self.input_table.dirty:
             raise ValueError("Apply data before calculating or exporting edited input/settings.")
         return config
 
     def _show_fit_diagnostics(self, result):
-        failed = result[~result["success_aT"].astype(bool) | ~result["success_bT"].astype(bool)]
-        if not failed.empty:
-            lines = [str(row.T_label) + ": " + str(row.get("diagnostic", "No valid fit; check overlap and bounds.")) for _, row in failed.iterrows()]
-            messagebox.showwarning(APP_TITLE, "Some conditions were not fitted successfully.\n" + "\n".join(lines), parent=self)
+        needs_review = ~result["success_aT"].astype(bool) | ~result["success_bT"].astype(bool)
+        if "diagnostic_aT" in result:
+            needs_review |= result["diagnostic_aT"].fillna("").ne("")
+        flagged = result[needs_review]
+        if not flagged.empty:
+            lines = []
+            for _, row in flagged.iterrows():
+                messages = [row.get(key) for key in ("diagnostic_aT", "diagnostic_bT", "diagnostic")]
+                details = " ".join(value for value in messages if isinstance(value, str) and value)
+                lines.append(f"{row.T_label}: {details or 'No valid fit; check overlap and bounds.'}")
+            messagebox.showwarning(APP_TITLE, "Check the shift results for these conditions.\n" + "\n".join(lines), parent=self)
 
     def _draw_scalar_plots(self, stage):
         ax = getattr(self, stage + "_curve_ax")
@@ -248,13 +365,13 @@ class TTSShiftGUI(tk.Tk):
         factor_ax.clear()
         ax.set_xscale("log")
         ax.set_yscale("log")
-        ax.set_xlabel("t × a_x")
-        ax.set_ylabel(self.config.response_name + "(t) × b_y")
+        ax.set_xlabel(r"$t a_x$ (s)")
+        ax.set_ylabel(rf"${self.config.response_name}(t)b_y$" + (" (Pa⁻¹)" if self.config.measurement == "creep" else " (Pa)"))
         ax.set_title("Shifted " + self.config.measurement + " curves")
         ax.set_box_aspect(MASTER_CURVE_BOX_ASPECT)
         configure_condition_axis(factor_ax, [], self.condition_axis_scale_var.get(),
                                  self._condition_axis_label())
-        factor_ax.set_ylabel("log10(a_x)" if stage == "horizontal" else "log10(b_y)")
+        factor_ax.set_ylabel(r"$\log_{10}(a_x)$" if stage == "horizontal" else r"$\log_{10}(b_y)$")
         if self.data and current is not None:
             rows = current.set_index("T_label")
             for label, d in self.data.items():
@@ -336,9 +453,7 @@ class TTSShiftGUI(tk.Tk):
             ("Input", [("Input scale", self.input_scale_var, ("linear", "log10", "ln")),
                        ("Delimiter", self.delimiter_var, ("auto", "comma", "tab", "whitespace"))]),
             ("Condition", [("Name", self.condition_name_var, None), ("Unit", self.condition_unit_var, None)]),
-            ("Automatic calculation", [("Shift mode", self.shift_mode_var, ("both", "horizontal_only", "vertical_only", "none")),
-                ("Fixed log10(a_x)", self.fixed_x_var, None), ("Fixed log10(b_y)", self.fixed_y_var, None),
-                ("Minimum overlap", self.min_overlap_var, None),
+            ("Automatic calculation", [("Minimum overlap", self.min_overlap_var, None),
                 ("Loss b", self.loss_b_var, None), ("Loss c", self.loss_c_var, None),
                 ("aT lower (log10)", self.at_lower_var, None), ("aT upper (log10)", self.at_upper_var, None),
                 ("bT lower (log10)", self.bt_lower_var, None), ("bT upper (log10)", self.bt_upper_var, None)]),
@@ -428,7 +543,7 @@ class TTSShiftGUI(tk.Tk):
             height=10,
         )
         for key, heading, width in [
-            ("T", "Condition", 85),
+            ("T", "Condition", 78),
             ("points", "Points", 55),
             ("omega_min", "x min", 90),
             ("omega_max", "x max", 90),
@@ -442,13 +557,32 @@ class TTSShiftGUI(tk.Tk):
         self.preview_tree.grid(row=0, column=0, sticky="nsew")
         preview_scroll.grid(row=0, column=1, sticky="ns")
 
-        button_bar = ttk.Frame(recognized_group)
-        button_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(
-            button_bar,
-            text="Open horizontal-shift tab",
-            command=lambda: self.notebook.select(self.horizontal_tab),
-        ).pack(side="left", padx=6)
+        settings = ttk.LabelFrame(left_panel, text="Shift settings", padding=8)
+        settings.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self.fit_response_lists = {}
+        self.fit_response_names = {}
+        self.fix_shift_vars = {}
+        self.fixed_shift_entries = {}
+        for column, (axis, value) in enumerate((("Horizontal", self.fixed_x_var), ("Vertical", self.fixed_y_var))):
+            panel = ttk.Frame(settings, padding=4)
+            panel.grid(row=0, column=column, sticky="nsew")
+            settings.columnconfigure(column, weight=1)
+            ttk.Label(panel, text=f"{axis} fit responses").pack(anchor="w")
+            responses = tk.Listbox(panel, selectmode="multiple", exportselection=False, height=4, width=16)
+            responses.pack(fill="x")
+            self.fit_response_lists[axis] = responses
+            fixed = tk.BooleanVar(value=False)
+            self.fix_shift_vars[axis] = fixed
+            label = "a_x" if column == 0 else "b_y"
+            ttk.Checkbutton(panel, text=f"Fix {label}", variable=fixed,
+                            command=self._sync_fixed_shifts).pack(anchor="w", pady=(4, 0))
+            ttk.Label(panel, text=f"log₁₀({label})").pack(anchor="w")
+            entry = ttk.Entry(panel, textvariable=value, width=10, state="disabled")
+            entry.pack(anchor="w")
+            self.fixed_shift_entries[axis] = entry
+        ttk.Button(settings, text="Run shifts", command=self.run_shifts).grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 0)
+        )
 
         preview_plot_group = ttk.LabelFrame(right_panel, text="Input preview", padding=8)
         preview_plot_group.grid(row=0, column=0, sticky="nsew")
@@ -471,77 +605,101 @@ class TTSShiftGUI(tk.Tk):
         draw_unshifted_preview(self.preview_gp_ax, self.preview_tan_ax, None)
         self.preview_canvas.draw_idle()
 
+    def _sync_fixed_shifts(self):
+        fixed = tuple(self.fix_shift_vars[axis].get() for axis in ("Horizontal", "Vertical"))
+        modes = {
+            (False, False): "both",
+            (False, True): "horizontal_only",
+            (True, False): "vertical_only",
+            (True, True): "none",
+        }
+        self.shift_mode_var.set(modes[fixed])
+        for axis, is_fixed in zip(("Horizontal", "Vertical"), fixed):
+            self.fixed_shift_entries[axis].configure(state="normal" if is_fixed else "disabled")
+
+    def _configure_fit_responses(self, config):
+        for axis, choices, defaults in zip(("Horizontal", "Vertical"), config.response_options,
+                                            config.default_fit_responses):
+            signature = (config.measurement, config.template, choices)
+            if self.fit_response_names.get(axis) == signature:
+                continue
+            self.fit_response_names[axis] = signature
+            widget = self.fit_response_lists[axis]
+            widget.delete(0, "end")
+            for index, name in enumerate(choices):
+                widget.insert("end", name)
+                if name in defaults:
+                    widget.selection_set(index)
+
+    def run_shifts(self):
+        if not self._require_data():
+            return
+        try:
+            self._sync_fixed_shifts()
+            config = self._calculation_config()
+            selected = {}
+            for axis, widget in self.fit_response_lists.items():
+                names = tuple(widget.get(index) for index in widget.curselection())
+                if not names and not self.fix_shift_vars[axis].get():
+                    raise ValueError(f"Select at least one {axis.lower()} fit response.")
+                selected[axis] = names
+            config = replace(config, horizontal_responses=selected["Horizontal"],
+                             vertical_responses=selected["Vertical"])
+            horizontal, final = self.controller.run_shifts(config)
+            self.config = config
+            self.horizontal_current = self._prepare_horizontal_table(horizontal)
+            self.vertical_current = self._prepare_vertical_table(final)
+        except Exception as exc:
+            self._show_error("Shift estimation failed", exc)
+            return
+        self.vertical_stale = False
+        self._vertical_y_center_log = None
+        self._refresh_horizontal_view()
+        self._refresh_vertical_view()
+        self.notebook.select(self.vertical_tab)
+        self.status_var.set("Shift calculation completed. Review or export the results.")
+        self._show_fit_diagnostics(final)
+
     def _build_horizontal_tab(self) -> None:
-        self.horizontal_tab.rowconfigure(1, weight=1)
+        self.horizontal_tab.rowconfigure(2, weight=1)
         self.horizontal_tab.columnconfigure(0, weight=1)
 
         controls = ttk.Frame(self.horizontal_tab, padding=(8, 8, 8, 4))
         controls.grid(row=0, column=0, sticky="ew")
 
-        ttk.Button(controls, text="Run horizontal / joint shift", command=self.run_horizontal_shift).pack(side="left")
-        ttk.Label(controls, text="Condition").pack(side="left", padx=(14, 4))
-        self.horizontal_temperature_combo = ttk.Combobox(
-            controls,
-            textvariable=self.horizontal_temperature_var,
-            state="readonly",
-            width=12,
-        )
-        self.horizontal_temperature_combo.pack(side="left")
-        self.horizontal_temperature_combo.bind("<<ComboboxSelected>>", self._horizontal_combo_selected)
+        ttk.Label(controls, text="Step").pack(side="left", padx=(8, 4))
+        ttk.Entry(controls, textvariable=self.horizontal_step_var, width=6).pack(side="left")
+        ttk.Label(controls, text="Shift + key").pack(side="left", padx=(8, 4))
+        ttk.Entry(controls, textvariable=self.horizontal_shift_step_var, width=6).pack(side="left")
 
-        ttk.Label(controls, text="Step").pack(side="left", padx=(14, 4))
-        ttk.Entry(controls, textvariable=self.horizontal_step_var, width=8).pack(side="left")
-        ttk.Label(controls, text="Shift+step").pack(side="left", padx=(8, 4))
-        ttk.Entry(controls, textvariable=self.horizontal_shift_step_var, width=8).pack(side="left")
+        buttons = ttk.Frame(controls.master, padding=(8, 0, 8, 4))
+        buttons.grid(row=1, column=0, sticky="ew")
+        ttk.Button(buttons, text="←", width=4, command=lambda: self.adjust_horizontal(-1, False)).pack(side="left", padx=(12, 2))
+        ttk.Button(buttons, text="→", width=4, command=lambda: self.adjust_horizontal(1, False)).pack(side="left", padx=2)
+        ttk.Button(buttons, text="Reset selected", command=self.reset_selected_horizontal).pack(side="left", padx=(12, 2))
+        ttk.Button(buttons, text="Reset all", command=self.reset_all_horizontal).pack(side="left", padx=2)
 
-        ttk.Button(controls, text="←", width=4, command=lambda: self.adjust_horizontal(-1, False)).pack(side="left", padx=(12, 2))
-        ttk.Button(controls, text="→", width=4, command=lambda: self.adjust_horizontal(1, False)).pack(side="left", padx=2)
-        ttk.Button(controls, text="Reset selected", command=self.reset_selected_horizontal).pack(side="left", padx=(12, 2))
-        ttk.Button(controls, text="Reset all", command=self.reset_all_horizontal).pack(side="left", padx=2)
-
-        pane = ttk.Panedwindow(self.horizontal_tab, orient="horizontal")
-        pane.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
-
-        graph_frame = ttk.Frame(pane)
-        table_frame = ttk.Frame(pane)
-        pane.add(graph_frame, weight=3)
-        pane.add(table_frame, weight=2)
-
-        graph_frame.rowconfigure(0, weight=1)
-        graph_frame.columnconfigure(0, weight=1)
-        self.horizontal_figure = Figure(figsize=(8, 7), dpi=100)
+        table_frame = ttk.Frame(self.horizontal_tab)
+        table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.horizontal_figure = Figure(figsize=(8, 7), dpi=RESULT_DISPLAY_DPI)
+        self.horizontal_figure.subplots_adjust(left=0.15, right=0.96, bottom=0.10, top=0.92, hspace=0.42)
         gs = self.horizontal_figure.add_gridspec(2, 1, height_ratios=(3.2, 1.35))
         self.horizontal_curve_ax = self.horizontal_figure.add_subplot(gs[0, 0])
         self.horizontal_factor_ax = self.horizontal_figure.add_subplot(gs[1, 0])
-        self.horizontal_figure.subplots_adjust(left=0.11, right=0.98, bottom=0.09, top=0.95, hspace=0.38)
-        self.horizontal_canvas = FigureCanvasTkAgg(self.horizontal_figure, master=graph_frame)
-        self.horizontal_canvas_widget = self.horizontal_canvas.get_tk_widget()
-        self.horizontal_canvas_widget.grid(row=0, column=0, sticky="nsew")
-        self.horizontal_canvas_widget.bind(
-            "<Configure>", lambda _event: self._schedule_plot_resize("horizontal"), add="+"
-        )
-        toolbar = NavigationToolbar2Tk(self.horizontal_canvas, graph_frame, pack_toolbar=False)
-        toolbar.update()
-        toolbar.grid(row=1, column=0, sticky="ew")
+        self.horizontal_canvas = FigureCanvasAgg(self.horizontal_figure)
 
         table_frame.rowconfigure(1, weight=1)
         table_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            table_frame,
-            text="Click Show to display/hide a condition. Double-click log10(a_x) or a_x to edit.",
-            wraplength=500,
-        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
-
         h_columns = [
-            ("visible", "Show", 70),
-            ("T", "Condition", 85),
-            ("log10", "log10(a_x)", 95),
-            ("factor", "a_x", 95),
+            ("visible", "Show", 58),
+            ("T", "Condition", 78),
+            ("log10", "log₁₀(a_x)", 78),
+            ("factor", "a_x", 78),
             ("auto", "Calculated log10(a_x)", 115),
             ("loss", "Loss", 95),
             ("overlap", "Overlap", 75),
             ("manual", "Manual", 70),
-            ("status", "Status", 75),
+            ("status", "Status", 62),
         ]
         self.horizontal_table = EditableShiftTable(
             table_frame,
@@ -553,6 +711,7 @@ class TTSShiftGUI(tk.Tk):
             on_toggle=self.toggle_horizontal_visibility,
         )
         self.horizontal_table.grid(row=1, column=0, sticky="nsew")
+        self._update_result_table_columns()
         self._draw_empty_horizontal_plots()
 
     def _build_vertical_tab(self) -> None:
@@ -562,43 +721,66 @@ class TTSShiftGUI(tk.Tk):
         controls = ttk.Frame(self.vertical_tab, padding=(8, 8, 8, 4))
         controls.grid(row=0, column=0, sticky="ew")
 
-        ttk.Button(controls, text="Run vertical shift", command=self.run_vertical_shift).pack(side="left")
-        ttk.Label(controls, text="Condition").pack(side="left", padx=(14, 4))
-        self.vertical_temperature_combo = ttk.Combobox(
-            controls,
-            textvariable=self.vertical_temperature_var,
-            state="readonly",
-            width=12,
-        )
-        self.vertical_temperature_combo.pack(side="left")
-        self.vertical_temperature_combo.bind("<<ComboboxSelected>>", self._vertical_combo_selected)
-
-        ttk.Label(controls, text="Step").pack(side="left", padx=(14, 4))
-        ttk.Entry(controls, textvariable=self.vertical_step_var, width=8).pack(side="left")
-        ttk.Label(controls, text="Shift+step").pack(side="left", padx=(8, 4))
-        ttk.Entry(controls, textvariable=self.vertical_shift_step_var, width=8).pack(side="left")
-
-        ttk.Button(controls, text="↓", width=4, command=lambda: self.adjust_vertical(-1, False)).pack(side="left", padx=(12, 2))
-        ttk.Button(controls, text="↑", width=4, command=lambda: self.adjust_vertical(1, False)).pack(side="left", padx=2)
-        ttk.Button(controls, text="Reset selected", command=self.reset_selected_vertical).pack(side="left", padx=(12, 2))
-        ttk.Button(controls, text="Reset all", command=self.reset_all_vertical).pack(side="left", padx=2)
         ttk.Button(controls, text="Export", command=self.export_results).pack(side="right")
+        self.show_result_details_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(controls, text="Fit details", variable=self.show_result_details_var,
+                        command=self._update_result_table_columns).pack(side="left", padx=(0, 12))
+        self.refit_vertical_button = ttk.Button(
+            controls, text="Refit vertical shifts", command=self._refit_vertical, state="disabled",
+        )
+        self.refit_vertical_button.pack(side="left")
+        self.reference_plot_button = ttk.Button(
+            controls, text="Horizontal fit plot…", command=self._open_reference_plot, state="disabled",
+        )
+        self.reference_plot_button.pack(side="left", padx=(8, 0))
+        self.reference_plot_window = None
+        self.factor_plot_window = None
+        self.factor_plot_button = ttk.Button(
+            controls, text="Shift factors…", command=self._open_factor_plot, state="disabled",
+        )
+        self.factor_plot_button.pack(side="left", padx=(8, 0))
 
         pane = ttk.Panedwindow(self.vertical_tab, orient="horizontal")
         pane.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
 
         graph_frame = ttk.Frame(pane)
-        table_frame = ttk.Frame(pane)
-        pane.add(graph_frame, weight=3)
-        pane.add(table_frame, weight=2)
+        factor_panel = ttk.Frame(pane, width=480, height=540)
+        factor_panel.grid_propagate(False)
+        factor_panel.columnconfigure(0, weight=1)
+        factor_panel.rowconfigure(0, weight=1)
+        adjustments = ttk.Notebook(factor_panel)
+        self.horizontal_tab = ttk.Frame(adjustments)
+        table_frame = ttk.Frame(adjustments)
+        adjustments.add(self.horizontal_tab, text="Horizontal factors")
+        adjustments.add(table_frame, text="Vertical factors")
+        adjustments.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
+        pane.add(factor_panel, weight=0)
+        pane.add(graph_frame, weight=1)
+
+        controls = ttk.Frame(table_frame, padding=(8, 8, 8, 4))
+        controls.grid(row=0, column=0, sticky="ew")
+        ttk.Label(controls, text="Step").pack(side="left", padx=(8, 4))
+        ttk.Entry(controls, textvariable=self.vertical_step_var, width=6).pack(side="left")
+        ttk.Label(controls, text="Shift + key").pack(side="left", padx=(8, 4))
+        ttk.Entry(controls, textvariable=self.vertical_shift_step_var, width=6).pack(side="left")
+
+        buttons = ttk.Frame(controls.master, padding=(8, 0, 8, 4))
+        buttons.grid(row=1, column=0, sticky="ew")
+        ttk.Button(buttons, text="↓", width=4, command=lambda: self.adjust_vertical(-1, False)).pack(side="left", padx=(12, 2))
+        ttk.Button(buttons, text="↑", width=4, command=lambda: self.adjust_vertical(1, False)).pack(side="left", padx=2)
+        ttk.Button(buttons, text="Reset selected", command=self.reset_selected_vertical).pack(side="left", padx=(12, 2))
+        ttk.Button(buttons, text="Reset all", command=self.reset_all_vertical).pack(side="left", padx=2)
+
 
         graph_frame.rowconfigure(0, weight=1)
         graph_frame.columnconfigure(0, weight=1)
-        self.vertical_figure = Figure(figsize=(8, 7), dpi=100)
-        gs = self.vertical_figure.add_gridspec(2, 1, height_ratios=(3.2, 1.35))
-        self.vertical_curve_ax = self.vertical_figure.add_subplot(gs[0, 0])
-        self.vertical_factor_ax = self.vertical_figure.add_subplot(gs[1, 0])
-        self.vertical_figure.subplots_adjust(left=0.11, right=0.98, bottom=0.09, top=0.95, hspace=0.38)
+        self.vertical_figure = Figure(figsize=(7, 6), dpi=RESULT_DISPLAY_DPI)
+        self.vertical_curve_ax = self.vertical_figure.add_subplot()
+        self.vertical_figure.subplots_adjust(left=0.15, right=0.97, bottom=0.12, top=0.93)
+        self.factor_figure = Figure(figsize=(4.65, 2.45), dpi=RESULT_DISPLAY_DPI)
+        self.factor_figure.subplots_adjust(left=0.16, right=0.95, bottom=0.22, top=0.87)
+        self.vertical_factor_ax = self.factor_figure.add_subplot()
+        self.factor_canvas = FigureCanvasAgg(self.factor_figure)
         self.vertical_canvas = FigureCanvasTkAgg(self.vertical_figure, master=graph_frame)
         self.vertical_canvas_widget = self.vertical_canvas.get_tk_widget()
         self.vertical_canvas_widget.grid(row=0, column=0, sticky="nsew")
@@ -609,31 +791,22 @@ class TTSShiftGUI(tk.Tk):
         toolbar.update()
         toolbar.grid(row=1, column=0, sticky="ew")
 
-        table_frame.rowconfigure(2, weight=1)
+        table_frame.rowconfigure(4, weight=1)
         table_frame.columnconfigure(0, weight=1)
         self.vertical_warning_var = tk.StringVar(value="")
-        ttk.Label(table_frame, textvariable=self.vertical_warning_var, foreground="#9a4f00", wraplength=500).grid(
-            row=0, column=0, sticky="w", pady=(0, 4)
+        ttk.Label(table_frame, textvariable=self.vertical_warning_var, foreground="#9a4f00", wraplength=390).grid(
+            row=2, column=0, sticky="w", pady=(0, 4)
         )
-        ttk.Label(
-            table_frame,
-            text=(
-                "Click Show to display/hide a condition. Double-click log10(b_y) or b_y to edit. "
-                "G' uses open markers and G'' uses filled markers; both use solid lines."
-            ),
-            wraplength=500,
-        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
-
         v_columns = [
-            ("visible", "Show", 70),
-            ("T", "Condition", 85),
-            ("log10", "log10(b_y)", 95),
-            ("factor", "b_y", 95),
+            ("visible", "Show", 58),
+            ("T", "Condition", 78),
+            ("log10", "log₁₀(b_y)", 78),
+            ("factor", "b_y", 78),
             ("auto", "Calculated log10(b_y)", 115),
             ("loss", "Loss", 95),
             ("overlap", "Overlap", 75),
             ("manual", "Manual", 70),
-            ("status", "Status", 75),
+            ("status", "Status", 62),
         ]
         self.vertical_table = EditableShiftTable(
             table_frame,
@@ -644,8 +817,13 @@ class TTSShiftGUI(tk.Tk):
             toggle_columns={"visible"},
             on_toggle=self.toggle_vertical_visibility,
         )
-        self.vertical_table.grid(row=2, column=0, sticky="nsew")
-        self._draw_empty_vertical_plots()
+        self.vertical_table.grid(row=4, column=0, sticky="nsew")
+        self._draw_result_plots()
+
+    def _update_result_table_columns(self):
+        columns = "#all" if self.show_result_details_var.get() else ("visible", "T", "log10", "factor", "status")
+        for table in (self.horizontal_table, self.vertical_table):
+            table.tree.configure(displaycolumns=columns)
 
     # ------------------------------------------------------------------
     # Configuration and loading
@@ -731,6 +909,9 @@ class TTSShiftGUI(tk.Tk):
             input_format="stacked_header",
             T_ref=self.t_ref_var.get().strip(),
             measurement=self.measurement_var.get(),
+            template=self._configured_template(),
+            sequential_scalar_fit=True,
+            fit_partial_conditions=True,
             condition_name=self.condition_name_var.get().strip(),
             condition_unit=self.condition_unit_var.get().strip(),
             shift_mode=self.shift_mode_var.get(),
@@ -835,17 +1016,26 @@ class TTSShiftGUI(tk.Tk):
         initial = non_ref[0] if non_ref else temperatures[0]
         self.selected_horizontal_temperature = initial
         self.selected_vertical_temperature = initial
-        self.horizontal_temperature_var.set(initial)
-        self.vertical_temperature_var.set(initial)
-        self.horizontal_temperature_combo.configure(values=temperatures)
-        self.vertical_temperature_combo.configure(values=temperatures)
 
+        if hasattr(self, "fit_response_lists"):
+            self._configure_fit_responses(config)
         self._refresh_preview()
         self._refresh_horizontal_view()
         self._refresh_vertical_view()
+        self._draw_horizontal_plots()
+        self._draw_vertical_plots()
+        incomplete = [label for label, block in data.items() if block.get("missing_values")]
+        if incomplete:
+            messagebox.showwarning(
+                APP_TITLE,
+                "Missing values in: " + ", ".join(incomplete)
+                + "\n\nAfter fitting the complete conditions, the remaining conditions are fitted "
+                  "with the available response data using a joint horizontal and vertical shift.",
+                parent=self,
+            )
         self.status_var.set(
             f"Loaded {len(temperatures)} conditions from {config.data_path.name}. "
-            "Run the horizontal shift next."
+            "Select fit responses and run shifts."
         )
 
     def _refresh_preview(self) -> None:
@@ -855,17 +1045,30 @@ class TTSShiftGUI(tk.Tk):
             return
         for T in sorted(self.data.keys(), key=temp_sort_value):
             d = self.data[T]
-            omega = np.asarray(d["time"] if "time" in d else d["omega"], dtype=float)
+            if self.config.template:
+                omega = d["values"][self.config.template.x]
+                omega = omega[np.isfinite(omega)]
+            else:
+                omega = np.asarray(d["time"] if "time" in d else d["omega"], dtype=float)
             self.preview_tree.insert(
                 "",
                 "end",
                 values=(
                     T,
                     len(omega),
-                    _format_float(np.nanmin(omega)),
-                    _format_float(np.nanmax(omega)),
+                    _format_float(np.nanmin(omega)) if len(omega) else "—",
+                    _format_float(np.nanmax(omega)) if len(omega) else "—",
                 ),
             )
+        if self.config.template:
+            ax = self.preview_gp_ax
+            region = self._template_plot_regions.setdefault(ax, ax.get_subplotspec())
+            self.preview_tan_ax.set_visible(False)
+            draw_template_curves(ax, region.get_gridspec()[:, 0], self.data,
+                                 self.config.template, self.temperature_colors)
+            self.preview_canvas.draw_idle()
+            return
+        self._restore_template_plot(self.preview_gp_ax)
         draw_unshifted_preview(
             self.preview_gp_ax,
             self.preview_tan_ax,
@@ -877,59 +1080,19 @@ class TTSShiftGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Automatic estimation
     # ------------------------------------------------------------------
-    def run_horizontal_shift(self) -> None:
-        if not self._require_data():
+    def _refit_vertical(self):
+        if not self._require_vertical_results():
             return
         try:
-            self.config = self._calculation_config()
-            result = self.controller.run_horizontal(self.config)
-            result = self._prepare_horizontal_table(result)
-        except Exception as exc:
-            self._show_error("Horizontal-shift estimation failed", exc)
-            return
-
-        self.horizontal_current = result
-        self.vertical_current = None
-        self.vertical_stale = False
-        self._horizontal_artists = None
-        self._vertical_artists = None
-        self._horizontal_y_center_log = None
-        self._vertical_y_center_log = None
-        self._horizontal_plot_dirty = True
-        self._vertical_plot_dirty = True
-        self._refresh_horizontal_view()
-        self._refresh_vertical_view()
-        self.status_var.set("Shift estimation completed. Manual adjustment is available.")
-        self._show_fit_diagnostics(result)
-
-    def run_vertical_shift(self) -> None:
-        if not self._require_data():
-            return
-        try:
-            self.config = self._calculation_config()
-            standalone = self.horizontal_current is None
+            self._calculation_config()
             result = self.controller.run_vertical(self.horizontal_current, self.config)
-            if standalone:
-                self.config = self.controller.state.config
-                self.shift_mode_var.set(self.config.shift_mode)
-                self.horizontal_current = self._prepare_horizontal_table(self.controller.state.horizontal_shifts)
-                self._horizontal_artists = None
-                self._horizontal_y_center_log = None
-                self._horizontal_plot_dirty = True
-            result = self._prepare_vertical_table(result)
+            self.vertical_current = self._prepare_vertical_table(result)
         except Exception as exc:
             self._show_error("Vertical-shift estimation failed", exc)
             return
-
-        self.vertical_current = result
         self.vertical_stale = False
-        self._vertical_artists = None
-        self._vertical_y_center_log = None
-        self._vertical_plot_dirty = True
-        if standalone:
-            self._refresh_horizontal_view()
         self._refresh_vertical_view()
-        self.status_var.set("Vertical shift completed. Manual adjustment and export are available.")
+        self.status_var.set("Vertical factors were recalculated using the current horizontal factors.")
         self._show_fit_diagnostics(result)
 
     def _prepare_horizontal_table(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -955,19 +1118,12 @@ class TTSShiftGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Selection synchronization
     # ------------------------------------------------------------------
-    def _horizontal_combo_selected(self, _event=None) -> None:
-        self.select_horizontal_temperature(self.horizontal_temperature_var.get())
-
-    def _vertical_combo_selected(self, _event=None) -> None:
-        self.select_vertical_temperature(self.vertical_temperature_var.get())
-
     def select_horizontal_temperature(self, temperature: str) -> None:
         if not temperature:
             return
         temperature = str(temperature)
         changed = temperature != self.selected_horizontal_temperature
         self.selected_horizontal_temperature = temperature
-        self.horizontal_temperature_var.set(temperature)
         self.horizontal_table.select_iid(temperature)
         if changed:
             self._request_horizontal_plot_update()
@@ -978,7 +1134,6 @@ class TTSShiftGUI(tk.Tk):
         temperature = str(temperature)
         changed = temperature != self.selected_vertical_temperature
         self.selected_vertical_temperature = temperature
-        self.vertical_temperature_var.set(temperature)
         self.vertical_table.select_iid(temperature)
         if changed:
             self._request_vertical_plot_update()
@@ -1275,22 +1430,23 @@ class TTSShiftGUI(tk.Tk):
 
     def _on_tab_changed(self, _event=None) -> None:
         current = self.notebook.select()
-        if current == str(self.horizontal_tab) and self._horizontal_plot_dirty:
-            self._draw_horizontal_plots()
-        elif current == str(self.vertical_tab) and self._vertical_plot_dirty:
+        if current == str(self.vertical_tab) and self._vertical_plot_dirty:
             self._draw_vertical_plots()
 
     def _request_horizontal_plot_update(self) -> None:
         self._horizontal_plot_dirty = True
-        if self.notebook.select() == str(self.horizontal_tab):
-            self._draw_horizontal_plots()
+        if self.notebook.select() == str(self.vertical_tab):
+            self._request_vertical_plot_update()
 
     def _request_vertical_plot_update(self) -> None:
         self._vertical_plot_dirty = True
         if self.notebook.select() == str(self.vertical_tab):
             self._draw_vertical_plots()
+        else:
+            self._refresh_reference_plot()
 
     def _update_vertical_warning(self) -> None:
+        self.refit_vertical_button.configure(state="normal" if self.vertical_stale else "disabled")
         if self.vertical_stale:
             self.vertical_warning_var.set(
                 "Horizontal shifts changed after the vertical-shift calculation. "
@@ -1437,8 +1593,8 @@ class TTSShiftGUI(tk.Tk):
         self.horizontal_curve_ax.set_yscale("log")
         self.horizontal_curve_ax.set_box_aspect(MASTER_CURVE_BOX_ASPECT)
         self.horizontal_curve_ax.set_title("Horizontal-shifted tan(delta)")
-        self.horizontal_curve_ax.set_xlabel("omega * a_x")
-        self.horizontal_curve_ax.set_ylabel("tan(delta)")
+        self.horizontal_curve_ax.set_xlabel(r"$\omega a_x$ (rad s$^{-1}$)")
+        self.horizontal_curve_ax.set_ylabel(r"$\tan\delta$")
         try:
             self.horizontal_curve_ax.set_xlim(*self._plot_x_limits())
         except ValueError:
@@ -1446,9 +1602,10 @@ class TTSShiftGUI(tk.Tk):
         self.horizontal_factor_ax.set_title("Condition vs horizontal shift")
         configure_condition_axis(self.horizontal_factor_ax, [], self.condition_axis_scale_var.get(),
                                  self._condition_axis_label())
-        self.horizontal_factor_ax.set_ylabel("log10(a_x)")
+        self.horizontal_factor_ax.set_ylabel(r"$\log_{10}(a_x)$")
         self._apply_factor_y_direction(self.horizontal_factor_ax)
         self._horizontal_plot_dirty = False
+        self.horizontal_canvas.draw_idle()
 
     def _draw_empty_vertical_plots(self) -> None:
         self._vertical_artists = None
@@ -1458,8 +1615,8 @@ class TTSShiftGUI(tk.Tk):
         self.vertical_curve_ax.set_yscale("log")
         self.vertical_curve_ax.set_box_aspect(MASTER_CURVE_BOX_ASPECT)
         self.vertical_curve_ax.set_title("Horizontally and vertically shifted moduli")
-        self.vertical_curve_ax.set_xlabel("omega * a_x")
-        self.vertical_curve_ax.set_ylabel("G * b_y")
+        self.vertical_curve_ax.set_xlabel(r"$\omega a_x$ (rad s$^{-1}$)")
+        self.vertical_curve_ax.set_ylabel(r"$G^{\prime}b_y,\ G^{\prime\prime}b_y$ (Pa)")
         try:
             self.vertical_curve_ax.set_xlim(*self._plot_x_limits())
         except ValueError:
@@ -1467,11 +1624,16 @@ class TTSShiftGUI(tk.Tk):
         self.vertical_factor_ax.set_title("Condition vs vertical shift")
         configure_condition_axis(self.vertical_factor_ax, [], self.condition_axis_scale_var.get(),
                                  self._condition_axis_label())
-        self.vertical_factor_ax.set_ylabel("log10(b_y)")
+        self.vertical_factor_ax.set_ylabel(r"$\log_{10}(b_y)$")
         self._apply_factor_y_direction(self.vertical_factor_ax)
         self._vertical_plot_dirty = False
+        self.vertical_canvas.draw_idle()
 
     def _draw_horizontal_plots(self) -> None:
+        if self.config and self.config.template:
+            self._draw_template_shift_plot("horizontal")
+            return
+        self._restore_template_plot(self.horizontal_curve_ax)
         if self.config and self.config.measurement != "dynamic":
             self._draw_scalar_plots("horizontal")
             return
@@ -1598,8 +1760,8 @@ class TTSShiftGUI(tk.Tk):
         )
         ax.set_ylim(*y_limits)
         ax.set_title(f"Horizontal shift: tan(delta), reference={T_ref}")
-        ax.set_xlabel("omega * a_x")
-        ax.set_ylabel("tan(delta) = G'' / G'")
+        ax.set_xlabel(r"$\omega a_x$ (rad s$^{-1}$)")
+        ax.set_ylabel(r"$\tan\delta = G^{\prime\prime}/G^{\prime}$")
 
         self._update_factor_artists(
             factor_ax=self.horizontal_factor_ax,
@@ -1607,14 +1769,190 @@ class TTSShiftGUI(tk.Tk):
             df=self.horizontal_current,
             value_column="log10_aT",
             selected_temperature=selected,
-            ylabel="log10(a_x)",
+            ylabel=r"$\log_{10}(a_x)$",
             title="Condition vs horizontal shift factor",
             visibility_map=self.horizontal_visible,
         )
         self._horizontal_plot_dirty = False
         self.horizontal_canvas.draw_idle()
 
+    def _result_plot_data(self):
+        config = self.config
+        main_template = config.template
+        if main_template is None and config.measurement == "dynamic":
+            main_template = CurveTemplate(
+                "Dynamic", (Variable("w", r"$\omega$", "rad s⁻¹"),
+                            Variable("G1", r"$G^{\prime}$", "Pa"),
+                            Variable("G2", r"$G^{\prime\prime}$", "Pa")),
+                "w", ("G1", "G2"), "", ("G1", "G2"), dynamic=True,
+            )
+        elif main_template is None:
+            name = config.response_name
+            unit = "Pa⁻¹" if config.measurement == "creep" else "Pa"
+            main_template = CurveTemplate(
+                config.measurement, (Variable("t", "$t$", "s"), Variable(name, f"${name}(t)$", unit)),
+                "t", (name,), name, (name,),
+            )
+        names = config.horizontal_responses or config.default_fit_responses[0]
+        ratio = "tan δ" in config.unshifted_fit_responses and "tan δ" in names
+        reference_template = replace(
+            main_template, y=names,
+            variables=main_template.variables + ((Variable("tan δ", r"$\tan\delta$"),) if ratio else ()),
+        )
+        plot_data = {}
+        for condition, block in (self.data or {}).items():
+            logs = response_logs(block, config)
+            values = {name: 10.0 ** series for name, series in logs.items()}
+            values[main_template.x] = 10.0 ** block["x"]
+            plot_data[condition] = {"values": values}
+
+        return main_template, reference_template, plot_data
+
+    def _open_factor_plot(self):
+        if self.factor_plot_window is not None:
+            self.factor_plot_window.deiconify()
+            self.factor_plot_window.lift()
+            return
+
+        window = tk.Toplevel(self)
+        self.factor_plot_window = window
+        window.title("Shift factors")
+        window.geometry("640x420")
+        window.minsize(400, 300)
+        self.factor_canvas = FigureCanvasTkAgg(self.factor_figure, master=window)
+        self.factor_canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(self.factor_canvas, window).update()
+        window.protocol("WM_DELETE_WINDOW", self._close_factor_plot)
+        self.factor_canvas.draw_idle()
+
+    def _close_factor_plot(self):
+        self.factor_plot_window.destroy()
+        self.factor_plot_window = None
+        self.factor_canvas = FigureCanvasAgg(self.factor_figure)
+
+    def _open_reference_plot(self):
+        if self.reference_plot_window is not None:
+            self.reference_plot_window.deiconify()
+            self.reference_plot_window.lift()
+            return
+
+        window = tk.Toplevel(self)
+        self.reference_plot_window = window
+        window.title("Horizontal fit responses")
+        window.geometry("720x520")
+        window.minsize(440, 320)
+        figure = Figure(figsize=(7.2, 5.2), dpi=RESULT_DISPLAY_DPI)
+        figure.subplots_adjust(left=0.15, right=0.96, bottom=0.13, top=0.92)
+        self.reference_plot_ax = figure.add_subplot()
+        self.reference_plot_canvas = FigureCanvasTkAgg(figure, master=window)
+        self.reference_plot_canvas.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(self.reference_plot_canvas, window).update()
+        window.protocol("WM_DELETE_WINDOW", self._close_reference_plot)
+        self._refresh_reference_plot()
+
+    def _close_reference_plot(self):
+        self._template_plot_regions.pop(self.reference_plot_ax, None)
+        self.reference_plot_window.destroy()
+        self.reference_plot_window = None
+        self.reference_plot_ax = None
+        self.reference_plot_canvas = None
+
+    def _refresh_reference_plot(self):
+        if getattr(self, "reference_plot_window", None) is not None:
+            self._draw_horizontal_reference(self.reference_plot_ax)
+            self.reference_plot_canvas.draw_idle()
+
+    def _draw_horizontal_reference(self, ax):
+        _, template, data = self._result_plot_data()
+        region = self._template_plot_regions.setdefault(ax, ax.get_subplotspec())
+        draw_template_curves(ax, region, data, template, self.temperature_colors,
+                             stage="reference", shifts=self.vertical_current,
+                             visible=self.horizontal_visible, selected=self.selected_horizontal_temperature,
+                             x_limits=self._plot_x_limits(),
+                             unscaled_responses=self.config.unshifted_fit_responses)
+        ax.set_title("Horizontal fit responses", loc="left", fontsize=11, pad=8)
+        for sub_ax in ax.figure.axes:
+            if sub_ax is ax or getattr(sub_ax, "_template_base_axis", None) is ax:
+                sub_ax.set_xlim(*decade_limits(sub_ax.get_xlim()))
+                sub_ax.set_ylim(*decade_limits(sub_ax.get_ylim()))
+
+    def _draw_horizontal_export(self):
+        self._draw_horizontal_reference(self.horizontal_curve_ax)
+        factors = self.horizontal_factor_ax
+        factors.clear()
+        rows = self.horizontal_current
+        labels = rows.T_label.astype(str).tolist()
+        positions = configure_condition_axis(factors, labels, self.condition_axis_scale_var.get(),
+                                             self._condition_axis_label())
+        values = [v if self.horizontal_visible.get(label, True) else np.nan
+                  for label, v in zip(labels, rows.log10_aT)]
+        factors.plot(positions, values, "-o", markersize=4)
+        factors.set_ylabel(r"$\log_{10}(a_x)$")
+        if factors.get_xscale() == "log":
+            factors.set_xlim(*decade_limits(factors.get_xlim()))
+        factors.set_ylim(*decade_limits(factors.get_ylim(), logarithmic=False))
+        self._apply_factor_y_direction(factors)
+
+    def _draw_result_plots(self):
+        main = self.vertical_curve_ax
+        factors = self.vertical_factor_ax
+        self._restore_template_plot(main)
+        factors.clear()
+        factors.set_title("Shift factors", loc="left", fontsize=11, pad=8)
+        factors.set_ylabel(r"$\log_{10}$ factor", fontsize=9)
+        factors.tick_params(labelsize=8)
+        factors.grid(axis="y", color="#e2e7ed", linewidth=0.7)
+        factors.spines[["top", "right"]].set_visible(False)
+        current = self.vertical_current
+        labels = current.T_label.astype(str).tolist() if current is not None else []
+        positions = configure_condition_axis(factors, labels, self.condition_axis_scale_var.get(),
+                                             self._condition_axis_label())
+        if self.config is not None:
+            template, _, plot_data = self._result_plot_data()
+            region = self._template_plot_regions.setdefault(main, main.get_subplotspec())
+            draw_template_curves(main, region, plot_data, template, self.temperature_colors,
+                                 stage="vertical", shifts=current, visible=self.vertical_visible,
+                                 selected=self.selected_vertical_temperature, x_limits=self._plot_x_limits(),
+                                 unscaled_responses=self.config.unshifted_fit_responses)
+            if current is not None:
+                fit_master_curve_view(main.figure.axes, self._plot_x_limits())
+            for ax in main.figure.axes:
+                ax.tick_params(labelsize=8)
+                ax.grid(which="major", color="#e2e7ed", linewidth=0.7)
+                ax.spines[["top", "right"]].set_visible(False)
+        main.set_title("Master curves", loc="left", fontsize=11, pad=8)
+        for name in ("reference_plot_button", "factor_plot_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state="normal" if current is not None else "disabled")
+        self._refresh_reference_plot()
+        if current is not None:
+            for column, label, visibility, style in (
+                ("log10_aT", r"Horizontal $a_x$", self.horizontal_visible, "-o"),
+                ("log10_bT", r"Vertical $b_y$", self.vertical_visible, "--s"),
+            ):
+                values = [v if visibility.get(t, True) else np.nan
+                          for t, v in zip(labels, current[column])]
+                factors.plot(positions, values, style, label=label, markersize=4)
+            factors.axhline(0, color="gray", linestyle=":", linewidth=0.8)
+            factors.legend(fontsize=8, ncols=2, frameon=False)
+        if factors.get_xscale() == "log":
+            factors.set_xlim(*decade_limits(factors.get_xlim()))
+        factors.set_ylim(*decade_limits(factors.get_ylim(), logarithmic=False))
+        self._apply_factor_y_direction(factors)
+        self._vertical_plot_dirty = False
+        self.vertical_canvas.draw_idle()
+        if getattr(self, "factor_plot_window", None) is not None:
+            self.factor_canvas.draw_idle()
+
     def _draw_vertical_plots(self) -> None:
+        if hasattr(self, "factor_canvas"):
+            self._draw_result_plots()
+            return
+        if self.config and self.config.template:
+            self._draw_template_shift_plot("vertical")
+            return
+        self._restore_template_plot(self.vertical_curve_ax)
         if self.config and self.config.measurement != "dynamic":
             self._draw_scalar_plots("vertical")
             return
@@ -1770,8 +2108,8 @@ class TTSShiftGUI(tk.Tk):
         )
         ax.set_ylim(*y_limits)
         ax.set_title(f"Horizontal and vertical shifts, reference={T_ref}")
-        ax.set_xlabel("omega * a_x")
-        ax.set_ylabel("G * b_y")
+        ax.set_xlabel(r"$\omega a_x$ (rad s$^{-1}$)")
+        ax.set_ylabel(r"$G^{\prime}b_y,\ G^{\prime\prime}b_y$ (Pa)")
 
         self._update_factor_artists(
             factor_ax=self.vertical_factor_ax,
@@ -1779,7 +2117,7 @@ class TTSShiftGUI(tk.Tk):
             df=self.vertical_current,
             value_column="log10_bT",
             selected_temperature=selected,
-            ylabel="log10(b_y)",
+            ylabel=r"$\log_{10}(b_y)$",
             title="Condition vs vertical shift factor",
             visibility_map=self.vertical_visible,
         )
@@ -1844,7 +2182,8 @@ class TTSShiftGUI(tk.Tk):
         if not self._require_vertical_results():
             return
         try:
-            self.config = self._calculation_config()
+            settings = self._calculation_config()
+            self.config = replace(self.config, output_dir=settings.output_dir)
             output_dir = self.config.output_dir
             output_dir.mkdir(parents=True, exist_ok=True)
             self._save_path_settings()
@@ -1879,14 +2218,17 @@ class TTSShiftGUI(tk.Tk):
                 shifted_df = make_shifted_dataframe(self.data, final_shifts)
                 shifted_df.to_csv(output_dir / "rheo_shifted_data.csv", index=False)
 
-            # Ensure hidden tabs are synchronized before saving their figures.
-            self._draw_horizontal_plots()
+            self._draw_horizontal_export()
             self._draw_vertical_plots()
             self.horizontal_canvas.draw()
             self.vertical_canvas.draw()
             self.preview_figure.savefig(output_dir / "rheo_input_preview.png", dpi=200)
-            self.horizontal_figure.savefig(output_dir / "rheo_horizontal_shift_gui.png", dpi=200)
-            self.vertical_figure.savefig(output_dir / "rheo_vertical_shift_gui.png", dpi=200)
+            self.horizontal_figure.savefig(output_dir / "rheo_horizontal_shift_gui.png", dpi=RESULT_EXPORT_DPI)
+            result_path = output_dir / "rheo_vertical_shift_gui.png"
+            if hasattr(self, "factor_figure"):
+                self._save_result_plot(result_path)
+            else:
+                self.vertical_figure.savefig(result_path, dpi=RESULT_EXPORT_DPI)
 
             message = (
                 f"Export completed:\n{output_dir}\n\n"
@@ -1912,25 +2254,42 @@ class TTSShiftGUI(tk.Tk):
     # ------------------------------------------------------------------
     # Keyboard handling and validation
     # ------------------------------------------------------------------
+    def _save_result_plot(self, path):
+        from io import BytesIO
+        from PIL import Image
+
+        with BytesIO() as left, BytesIO() as right:
+            self.factor_figure.savefig(left, format="png", dpi=RESULT_EXPORT_DPI)
+            self.vertical_figure.savefig(right, format="png", dpi=RESULT_EXPORT_DPI)
+            left_plot, right_plot = Image.open(left), Image.open(right)
+            height = max(left_plot.height, right_plot.height)
+            result = Image.new("RGB", (left_plot.width + right_plot.width, height), "white")
+            result.paste(left_plot, (0, (height - left_plot.height) // 2))
+            result.paste(right_plot, (left_plot.width, 0))
+            result.save(path, dpi=(RESULT_EXPORT_DPI, RESULT_EXPORT_DPI))
+
     def _bind_keyboard_shortcuts(self) -> None:
-        self.bind_all("<Left>", lambda event: self._handle_arrow_key(event, "left", False), add="+")
-        self.bind_all("<Right>", lambda event: self._handle_arrow_key(event, "right", False), add="+")
-        self.bind_all("<Up>", lambda event: self._handle_arrow_key(event, "up", False), add="+")
-        self.bind_all("<Down>", lambda event: self._handle_arrow_key(event, "down", False), add="+")
-        self.bind_all("<Shift-Left>", lambda event: self._handle_arrow_key(event, "left", True), add="+")
-        self.bind_all("<Shift-Right>", lambda event: self._handle_arrow_key(event, "right", True), add="+")
-        self.bind_all("<Shift-Up>", lambda event: self._handle_arrow_key(event, "up", True), add="+")
-        self.bind_all("<Shift-Down>", lambda event: self._handle_arrow_key(event, "down", True), add="+")
+        # Widget bindings run before the Treeview class handles row navigation.
+        for key in ("Left", "Right", "Up", "Down"):
+            for shifted in (False, True):
+                pattern = f"<{'Shift-' if shifted else ''}{key}>"
+
+                def adjust(event, direction=key.lower(), large_step=shifted):
+                    return self._handle_arrow_key(event, direction, large_step)
+
+                for table in (self.horizontal_table, self.vertical_table):
+                    table.tree.bind(pattern, adjust, add="+")
+                self.bind_all(pattern, adjust, add="+")
 
     def _handle_arrow_key(self, event, key: str, shifted: bool):
         if event.widget.winfo_toplevel() != self:
             return None
         widget_class = event.widget.winfo_class()
-        if widget_class in {"Entry", "TEntry", "TCombobox", "Spinbox", "TSpinbox", "Text"}:
+        if widget_class in {"Entry", "TEntry", "TCombobox", "Spinbox", "TSpinbox", "Text", "Listbox"}:
             return None
 
         current_tab = self.notebook.select()
-        if current_tab == str(self.horizontal_tab) and key in {"left", "right"}:
+        if current_tab == str(self.vertical_tab) and key in {"left", "right"}:
             self.adjust_horizontal(-1 if key == "left" else 1, shifted)
             return "break"
         if current_tab == str(self.vertical_tab) and key in {"up", "down"}:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rheo-superposition"
-version = "5.0.5"
+version = "5.1.0"
 description = "Rheological superposition of dynamic, stress-relaxation and creep data"
 requires-python = ">=3.10"
 dependencies = [

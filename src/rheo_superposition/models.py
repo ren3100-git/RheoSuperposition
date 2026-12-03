@@ -7,6 +7,8 @@ from typing import Any
 
 import pandas as pd
 
+from .templates import CurveTemplate
+
 
 @dataclass(frozen=True)
 class TTSConfig:
@@ -56,6 +58,12 @@ class TTSConfig:
     save_shifted_data: bool = True
 
 
+    template: CurveTemplate | None = None
+    sequential_scalar_fit: bool = False
+    fit_partial_conditions: bool = False
+    horizontal_responses: tuple[str, ...] = ()
+    vertical_responses: tuple[str, ...] = ()
+
     def __post_init__(self):
         for bounds in (self.log10_aT_bounds, self.log10_bT_bounds):
             if len(bounds) != 2 or not all(math.isfinite(v) for v in bounds) or bounds[0] >= bounds[1]:
@@ -64,19 +72,54 @@ class TTSConfig:
             raise ValueError("Fixed shifts and loss parameters must be finite.")
         if self.loss_b <= 0 or self.loss_c <= 0:
             raise ValueError("Loss parameters must be positive.")
-        if self.measurement not in {"dynamic", "relaxation", "creep"}:
+        if self.measurement not in {"dynamic", "relaxation", "creep", "custom"}:
             raise ValueError("Unknown measurement type.")
+        if self.measurement == "custom" and self.template is None:
+            raise ValueError("Create or load a custom template first.")
+        if self.template is not None:
+            object.__setattr__(self, "condition_name", self.template.condition_name)
+            object.__setattr__(self, "condition_unit", self.template.condition_unit)
         if not self.condition_name.strip():
             raise ValueError("Condition name is required.")
         if self.input_scale not in {"linear", "log10", "ln"}:
             raise ValueError("Unknown input scale.")
         if self.min_overlap_points < 4:
             raise ValueError("Minimum overlap must be at least 4.")
-        if self.measurement != "dynamic":
+        if self.template is not None:
+            names = tuple(variable.name for variable in self.template.variables)
+            object.__setattr__(self, "stacked_header_block_size", len(names))
+            object.__setattr__(self, "stacked_header_expected_vars", names)
+        elif self.measurement != "dynamic":
             object.__setattr__(self, "stacked_header_block_size", 2)
             object.__setattr__(self, "stacked_header_expected_vars", ("t", self.response_name))
         if self.condition_name.lower() != "temperature":
             object.__setattr__(self, "temp_label_strip_suffixes", ())
+
+        horizontal, vertical = self.response_options
+        if len(set(self.horizontal_responses)) != len(self.horizontal_responses) or not set(self.horizontal_responses) <= set(horizontal):
+            raise ValueError("Invalid horizontal fit response.")
+        if len(set(self.vertical_responses)) != len(self.vertical_responses) or not set(self.vertical_responses) <= set(vertical):
+            raise ValueError("Invalid vertical fit response.")
+
+    @property
+    def response_options(self):
+        variables = self.stacked_header_expected_vars
+        x = self.template.x if self.template else variables[0]
+        responses = tuple(name for name in variables if name != x)
+        return responses + self.unshifted_fit_responses, responses
+
+    @property
+    def unshifted_fit_responses(self):
+        dynamic = self.template.dynamic if self.template else self.measurement == "dynamic"
+        return ("tan δ",) if dynamic else ()
+
+    @property
+    def default_fit_responses(self):
+        if self.unshifted_fit_responses:
+            return ("tan δ",), self.template.vertical if self.template else ("G1", "G2")
+        if self.template:
+            return (self.template.horizontal,), self.template.vertical
+        return (self.response_name,), (self.response_name,)
 
     @property
     def response_name(self):

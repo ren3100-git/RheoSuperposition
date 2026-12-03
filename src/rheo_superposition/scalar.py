@@ -32,35 +32,54 @@ def parse_scalar_table(raw, config, *, strict=False):
         if np.any(complete & ~valid):
             row = int(np.flatnonzero(complete & ~valid)[0]) + start + 1
             raise ValueError(f"Row {row}, condition {label}: both values must be finite and positive after conversion. Rows with missing values are skipped.")
+        missing_values = bool(config.fit_partial_conditions and np.any(values.notna().any(axis=1) & ~complete))
         numbers = numbers[valid]
-        if len(numbers) < 4 or len(np.unique(numbers[:, 0])) < 4:
+        if not missing_values and len(np.unique(numbers[:, 0])) < 4:
             raise ValueError(f"Condition {label}: at least four distinct positive times are required.")
         numbers = numbers[np.argsort(numbers[:, 0])]
         data[label] = dict(time=numbers[:, 0], response=numbers[:, 1],
                            x=np.log10(numbers[:, 0]), log_response=np.log10(numbers[:, 1]),
-                           measurement=config.measurement, response_name=config.response_name)
+                           measurement=config.measurement, response_name=config.response_name, missing_values=missing_values)
     if not data:
         raise ValueError('No valid condition blocks were found.')
     return data, traces
 
 
-def fit_curve(ref, target, config, *, fixed_x=None, fixed_y=None):
+def fit_curve(ref, target, config, *, fixed_x=None, fixed_y=None, check_alternatives=False, additional_curves=()):
     """Profile out vertical displacement and search all feasible x intervals."""
     from scipy.optimize import minimize_scalar
     from .shifts import make_cubic_spline
-    spline, (xmin, xmax), _, _ = make_cubic_spline(ref['x'], ref['log_response'])
-    x, y = np.asarray(target['x']), np.asarray(target['log_response'])
+    series = []
+    edges = []
     lower, upper = config.log10_aT_bounds
-    lower = max(lower, xmin - np.max(x))
-    upper = min(upper, xmax - np.min(x))
+    n_overlap = config.min_overlap_points
+    for reference, sample in ((ref, target), *additional_curves):
+        spline, (xmin, xmax), _, _ = make_cubic_spline(reference['x'], reference['log_response'])
+        x = np.sort(sample['x'])
+        if len(x) < n_overlap:
+            lower, upper = np.inf, -np.inf
+        else:
+            lower = max(lower, xmin - x[-n_overlap])
+            upper = min(upper, xmax - x[n_overlap - 1])
+            edges.extend(xmin - x[:len(x) - n_overlap + 1])
+            edges.extend(xmax - x[n_overlap - 1:])
+        series.append((spline, xmin, xmax, sample['x'], sample['log_response']))
     by = config.log10_bT_bounds
 
     def evaluate(dx):
-        mask = (x + dx >= xmin) & (x + dx <= xmax)
-        n = int(mask.sum())
-        if n < config.min_overlap_points:
-            return np.inf, np.nan, n, False
-        residual = y[mask] - spline(x[mask] + dx)
+        residuals = []
+        derivatives = []
+        counts = []
+        for spline, xmin, xmax, x, y in series:
+            shifted = x + dx
+            mask = (shifted >= xmin) & (shifted <= xmax)
+            counts.append(int(mask.sum()))
+            if counts[-1] < n_overlap:
+                return np.inf, np.nan, counts[-1], False
+            residuals.append(y[mask] - spline(shifted[mask]))
+            derivatives.append(spline(shifted[mask], 1))
+        residual = np.concatenate(residuals)
+        n = min(counts)
         def loss(dy):
             return custom_composite_loss(residual + dy, b=config.loss_b, c=config.loss_c)
         if fixed_y is None:
@@ -68,37 +87,54 @@ def fit_curve(ref, target, config, *, fixed_x=None, fixed_y=None):
             dy = float(result.x)
         else:
             dy = float(fixed_y)
-        slopes = spline(x[mask] + dx, 1)
+        slopes = np.concatenate(derivatives)
         ambiguous = bool(fixed_x is None and fixed_y is None and np.std(slopes) < 1e-3)
         if fixed_x is None and fixed_y is not None and np.max(np.abs(slopes)) < 1e-6:
             ambiguous = True
         return float(loss(dy)), dy, n, ambiguous
 
+    alternative = False
     if fixed_x is not None:
         dx = float(fixed_x)
-    elif lower >= upper:
+    elif lower > upper:
         dx = np.nan
     else:
         # Include overlap boundaries so narrow feasible regions cannot be missed.
-        n = config.min_overlap_points
-        xs = np.sort(x)
-        edges = np.concatenate(([lower, upper], xmin-xs[:len(xs)-n+1], xmax-xs[n-1:])) if len(xs) >= n else np.array([lower, upper])
-        edges = np.unique(np.clip(edges, lower, upper))
+        edges = np.unique(np.clip([lower, upper, *edges], lower, upper))
         grid = np.unique(np.concatenate((np.linspace(lower, upper, 241), edges, (edges[:-1]+edges[1:])/2)))
         scores = np.array([evaluate(v)[0] for v in grid])
         candidates = [(scores[i], grid[i]) for i in np.argsort(scores)[:8] if np.isfinite(scores[i])]
-        for _, guess in candidates.copy():
+        if check_alternatives:
+            minima = np.flatnonzero((scores[1:-1] <= scores[:-2]) & (scores[1:-1] < scores[2:])) + 1
+            candidates.extend((scores[i], grid[i]) for i in minima if np.isfinite(scores[i]))
+        def finite_objective(dx):
+            score = evaluate(dx)[0]
+            return score if np.isfinite(score) else 1e30
+
+        for _, guess in sorted(set(candidates)):
             i = int(np.searchsorted(grid, guess))
             lo, hi = grid[max(0, i-1)], grid[min(len(grid)-1, i+1)]
             if hi > lo:
-                result = minimize_scalar(lambda dx: evaluate(dx)[0], bounds=(lo, hi), method='bounded', options={'xatol': 1e-8})
-                if np.isfinite(result.fun):
-                    candidates.append((float(result.fun), float(result.x)))
-        dx = min(candidates)[1] if candidates else np.nan
+                result = minimize_scalar(finite_objective, bounds=(lo, hi), method='bounded', options={'xatol': 1e-8})
+                score = evaluate(result.x)[0]
+                if np.isfinite(score):
+                    candidates.append((float(score), float(result.x)))
+        best_score, dx = min(candidates) if candidates else (np.inf, np.nan)
+        if check_alternatives:
+            alternative = any(abs(candidate - dx) > 0.1 and score <= best_score + 1e-4
+                              for score, candidate in candidates)
     loss, dy, count, ambiguous = evaluate(dx) if np.isfinite(dx) else (np.inf, np.nan, 0, False)
     success = bool(np.isfinite(loss) and not ambiguous)
+    diagnostic = ''
+    if ambiguous:
+        diagnostic = ('Horizontal fit response is too flat.' if fixed_y is not None
+                      else 'Shifts cannot be separated; fix one factor.')
+    elif not success:
+        diagnostic = 'Insufficient overlap or no valid fit.'
+    elif alternative:
+        diagnostic = 'Several horizontal shifts have similar losses. Check the overlap and selected response.'
     return dict(dx=dx, dy=dy, loss=loss, count=count, success=success,
-                ambiguous=ambiguous, diagnostic='Shifts cannot be separated; fix one factor.' if ambiguous else ('' if success else 'Insufficient overlap or no valid fit.'))
+                ambiguous=ambiguous, diagnostic=diagnostic)
 
 
 def scalar_horizontal(data, config):

@@ -121,10 +121,7 @@ class EditableShiftTable(ttk.Frame):
         if not item or not column_id or column_id == "#0":
             return None
 
-        column_index = int(column_id[1:]) - 1
-        if not 0 <= column_index < len(self.column_keys):
-            return None
-        column_key = self.column_keys[column_index]
+        column_key = self.tree.column(column_id, "id")
         if column_key not in self.toggle_columns:
             return None
 
@@ -142,10 +139,7 @@ class EditableShiftTable(ttk.Frame):
         if not item or not column_id or column_id == "#0":
             return
 
-        column_index = int(column_id[1:]) - 1
-        if not 0 <= column_index < len(self.column_keys):
-            return
-        column_key = self.column_keys[column_index]
+        column_key = self.tree.column(column_id, "id")
         if column_key not in self.editable_columns:
             return
 

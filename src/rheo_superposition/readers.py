@@ -240,7 +240,8 @@ def build_trace_map_from_stacked_header(raw: pd.DataFrame, config: TTSConfig) ->
     """
     n_cols = raw.shape[1]
     block_size = int(config.stacked_header_block_size)
-    expected_vars = tuple(normalize_stacked_variable_label(v) for v in config.stacked_header_expected_vars)
+    normalize_var = (lambda value: str(value).strip()) if config.template else normalize_stacked_variable_label
+    expected_vars = tuple(normalize_var(v) for v in config.stacked_header_expected_vars)
 
     if block_size <= 0:
         raise ValueError("stacked_header_block_size must be positive.")
@@ -263,7 +264,7 @@ def build_trace_map_from_stacked_header(raw: pd.DataFrame, config: TTSConfig) ->
             raise ValueError(f"Block {block_index}: temperature label is empty.")
 
         vars_found = [
-            normalize_stacked_variable_label(raw.iat[config.stacked_header_variable_row, c])
+            normalize_var(raw.iat[config.stacked_header_variable_row, c])
             for c in cols
         ]
 
@@ -314,6 +315,9 @@ def parse_stacked_header_csv(config: TTSConfig) -> tuple[dict[str, dict[str, np.
 
 def parse_stacked_header_table(raw: pd.DataFrame, config: TTSConfig, *, strict: bool = False):
     """Parse the same three-header-row layout from a file or the editor."""
+    if config.template is not None:
+        from .templates import parse_template_table
+        return parse_template_table(raw, config)
     if config.measurement != "dynamic":
         from .scalar import parse_scalar_table
         return parse_scalar_table(raw, config, strict=strict)
@@ -351,33 +355,47 @@ def parse_stacked_header_table(raw: pd.DataFrame, config: TTSConfig, *, strict: 
         tmp = numeric_raw[[col_by_var["w"], col_by_var["G1"], col_by_var["G2"]]].copy()
         tmp.columns = ["omega", "Gp", "Gpp"]
         tmp = tmp.replace(r"(?i)^\s*(?:nan)?\s*$", np.nan, regex=True)
-        if strict:
-            complete = tmp.notna().all(axis=1)
-            numbers = tmp.apply(pd.to_numeric, errors="coerce")
-            converted = convert_to_linear(numbers.to_numpy(), config.input_scale)
-            valid_rows = np.isfinite(converted).all(axis=1) & (converted > 0).all(axis=1)
-            bad = complete.to_numpy() & ~valid_rows
-            if bad.any():
-                row = int(np.flatnonzero(bad)[0]) + config.stacked_header_data_start_row + 1
-                raise ValueError(f"Row {row}, T={T_label}: enter three finite numeric values "
-                                 "that are positive after scale conversion, rows with missing values are skipped.")
-            if int(valid_rows.sum()) < 4:
-                raise ValueError(f"T={T_label}: at least 4 data points are required.")
-        tmp = tmp.apply(pd.to_numeric, errors="coerce")
-        tmp = tmp.replace([np.inf, -np.inf], np.nan).dropna()
+        if config.fit_partial_conditions:
+            observed = tmp.notna().to_numpy()
+            converted = convert_to_linear(tmp.apply(pd.to_numeric, errors="coerce").to_numpy(), config.input_scale)
+            valid = np.isfinite(converted) & (converted > 0)
+            if strict and np.any(observed & ~valid):
+                row = int(np.nonzero(observed & ~valid)[0][0]) + config.stacked_header_data_start_row + 1
+                raise ValueError(f"Row {row}, T={T_label}: expected a finite positive value after conversion.")
+            converted[~valid] = np.nan
+            usable = valid[:, 0] & valid[:, 1:].any(axis=1)
+            omega, Gp, Gpp = converted[usable].T
+            missing_values = bool(np.any(observed.any(axis=1) & ~observed.all(axis=1)))
+        else:
+            if strict:
+                complete = tmp.notna().all(axis=1)
+                numbers = tmp.apply(pd.to_numeric, errors="coerce")
+                converted = convert_to_linear(numbers.to_numpy(), config.input_scale)
+                valid_rows = np.isfinite(converted).all(axis=1) & (converted > 0).all(axis=1)
+                bad = complete.to_numpy() & ~valid_rows
+                if bad.any():
+                    row = int(np.flatnonzero(bad)[0]) + config.stacked_header_data_start_row + 1
+                    raise ValueError(f"Row {row}, T={T_label}: enter three finite numeric values "
+                                     "that are positive after scale conversion, rows with missing values are skipped.")
+                if int(valid_rows.sum()) < 4:
+                    raise ValueError(f"T={T_label}: at least 4 data points are required.")
+            tmp = tmp.apply(pd.to_numeric, errors="coerce")
+            tmp = tmp.replace([np.inf, -np.inf], np.nan).dropna()
 
-        omega = convert_to_linear(tmp["omega"].to_numpy(), config.input_scale)
-        Gp = convert_to_linear(tmp["Gp"].to_numpy(), config.input_scale)
-        Gpp = convert_to_linear(tmp["Gpp"].to_numpy(), config.input_scale)
+            omega = convert_to_linear(tmp["omega"].to_numpy(), config.input_scale)
+            Gp = convert_to_linear(tmp["Gp"].to_numpy(), config.input_scale)
+            Gpp = convert_to_linear(tmp["Gpp"].to_numpy(), config.input_scale)
 
-        valid = np.isfinite(omega) & np.isfinite(Gp) & np.isfinite(Gpp)
-        valid &= (omega > 0) & (Gp > 0) & (Gpp > 0)
+            valid = np.isfinite(omega) & np.isfinite(Gp) & np.isfinite(Gpp)
+            valid &= (omega > 0) & (Gp > 0) & (Gpp > 0)
 
-        omega = omega[valid]
-        Gp = Gp[valid]
-        Gpp = Gpp[valid]
+            omega = omega[valid]
+            Gp = Gp[valid]
+            Gpp = Gpp[valid]
 
-        if len(omega) < 4:
+            missing_values = False
+
+        if len(omega) < 4 and not (config.fit_partial_conditions and missing_values):
             warnings.warn(f"Skipped T={T_label}: fewer than 4 valid points.")
             continue
 
@@ -388,6 +406,7 @@ def parse_stacked_header_table(raw: pd.DataFrame, config: TTSConfig, *, strict: 
         tan_delta = Gpp / Gp
 
         data[str(T_label)] = {
+            "missing_values": missing_values,
             "omega": omega,
             "Gp": Gp,
             "Gpp": Gpp,
@@ -436,7 +455,7 @@ def parse_rheology_input(config: TTSConfig) -> tuple[dict[str, dict[str, np.ndar
     fmt = str(config.input_format).lower()
 
     if fmt in {"column_names", "columns", "legacy"}:
-        if config.measurement != "dynamic" or config.condition_name.lower() != "temperature":
+        if config.template or config.measurement != "dynamic" or config.condition_name.lower() != "temperature":
             raise ValueError("Use stacked_header input for time-domain or non-temperature data.")
         data = parse_rheology_csv(config)
         df = read_rheology_table(config.data_path, delimiter=config.input_delimiter)

@@ -39,6 +39,11 @@ def save_tts_outputs(
                     input_scale=config.input_scale, shift_mode=config.shift_mode,
                     x_transform="x_shifted = x * a_x", y_transform="y_shifted = y * b_y",
                     factor_note="a_x is the direct multiplier of the plotted horizontal variable. For time data, a_x = 1/a_T when a_T is defined by t_reduced = t/a_T. b_y is the direct response multiplier; no reciprocal modulus/compliance convention is imposed.")
+    if config.horizontal_responses or config.vertical_responses:
+        metadata["horizontal_fit_responses"] = config.horizontal_responses
+        metadata["vertical_fit_responses"] = config.vertical_responses
+    if config.template:
+        metadata["template"] = json.loads(config.template.to_json())
     (config.output_dir / "analysis_metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if config.save_shifted_data:
@@ -72,6 +77,7 @@ def build_igor_trace_shift_commands(
     include_g2: bool = True,
     skip_failed: bool = True,
     measurement: str = "dynamic",
+    response_variables: tuple[str, ...] | None = None,
 ) -> str:
     """
     Generate IGOR commands to shift already plotted traces on a graph.
@@ -125,6 +131,9 @@ def build_igor_trace_shift_commands(
     if measurement != "dynamic":
         vars_to_shift = ["J" if measurement == "creep" else "G"]
 
+    if response_variables is not None:
+        vars_to_shift = response_variables
+
     wopt = _window_option(graph_name)
     shift_map = shifts.set_index("T_label").to_dict(orient="index")
 
@@ -137,7 +146,8 @@ def build_igor_trace_shift_commands(
 
     trace_map2 = trace_map.copy()
     trace_map2["T_label"] = trace_map2["T_label"].astype(str)
-    trace_map2["var"] = trace_map2["var"].astype(str).map(normalize_stacked_variable_label)
+    if response_variables is None:
+        trace_map2["var"] = trace_map2["var"].astype(str).map(normalize_stacked_variable_label)
 
     for T_label, block in trace_map2.groupby("T_label", sort=False):
         if T_label not in shift_map:
@@ -205,6 +215,8 @@ def save_igor_trace_shift_commands(
         graph_name=graph_name,
         include_reference=include_reference,
         measurement=config.measurement,
+        response_variables=tuple(v.name for v in config.template.variables if v.name != config.template.x)
+        if config.template else None,
     )
     out_path = config.output_dir / filename
     out_path.write_text(command_text, encoding="utf-8")

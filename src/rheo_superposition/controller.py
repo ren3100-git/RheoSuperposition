@@ -8,7 +8,7 @@ import pandas as pd
 from .exporters import save_igor_trace_shift_commands, save_tts_outputs
 from .models import AppState, TTSConfig
 from .readers import parse_rheology_input
-from .shifts import estimate_horizontal_shift_factors, estimate_vertical_shift_factors
+from .shifts import estimate_horizontal_shift_factors, estimate_shift_batches, estimate_vertical_shift_factors
 
 
 class TTSController:
@@ -55,12 +55,25 @@ class TTSController:
             horizontal_shifts["bT_is_fixed"] = horizontal_shifts["is_reference"].astype(bool)
             if "diagnostic" in horizontal_shifts:
                 horizontal_shifts["diagnostic"] = ""
-        result = estimate_vertical_shift_factors(self.state.data, horizontal_shifts, config)
+        if any(block.get("missing_values") for block in self.state.data.values()):
+            _, result = estimate_shift_batches(self.state.data, config, horizontal_shifts)
+        else:
+            result = estimate_vertical_shift_factors(self.state.data, horizontal_shifts, config)
         self.state.config = config
         self.state.horizontal_shifts = horizontal_shifts
         self.state.vertical_shifts = result
         self.state.vertical_stale = False
         return result
+
+    def run_shifts(self, config: TTSConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
+        if self.state.data is None:
+            raise RuntimeError("Load data before estimating shifts.")
+        horizontal, final = estimate_shift_batches(self.state.data, config)
+        self.state.config = config
+        self.state.horizontal_shifts = horizontal
+        self.state.vertical_shifts = final
+        self.state.vertical_stale = False
+        return horizontal, final
 
     def export(self, shifts: pd.DataFrame, config: TTSConfig) -> tuple[pd.DataFrame | None, Path]:
         if self.state.data is None or self.state.trace_map is None:
